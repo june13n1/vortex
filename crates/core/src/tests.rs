@@ -858,11 +858,14 @@ async fn disk_open_failure_transitions_task_to_failed_state() {
     let engine = DownloadEngine::new(DownloadConfig::default()).expect("engine");
     let tmp = TempDir::new().expect("tempdir");
 
-    // Create a directory with the exact same name as destination file so OpenOptions::open fails!
-    let blocker_dir = tmp.path().join("blocked.bin");
-    tokio::fs::create_dir_all(&blocker_dir).await.unwrap();
+    // Make the destination *directory* a regular file so no file can be created under it.
+    // (A same-named directory at the file path is no longer an error: the engine now picks
+    // a free name instead of clobbering whatever is already there.)
+    let blocker_file = tmp.path().join("not-a-dir");
+    tokio::fs::write(&blocker_file, b"x").await.unwrap();
 
     let mut task = make_task(addr, &tmp, "blocked.bin");
+    task.destination_dir = blocker_file;
     let (_tx, rx) = tokio::sync::watch::channel(DownloadControl::Run);
 
     let err = engine
@@ -926,4 +929,271 @@ async fn queue_manager_can_resume_cancelled_task() {
 
     handle.shutdown().await.unwrap();
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn fresh_download_never_overwrites_existing_file_and_same_names_do_not_collide() {
+    let payload = make_payload(64 * 1024);
+    let state = MockServerState::new(payload.clone(), "\"unique\"");
+    let (addr, server_handle) = spawn_mock_server(state).await;
+
+    let engine = DownloadEngine::new(DownloadConfig::default()).expect("engine");
+    let tmp = TempDir::new().expect("tempdir");
+
+    // A user file that already sits at the target name must survive untouched.
+    let existing = tmp.path().join("setup.exe");
+    tokio::fs::write(&existing, b"user data").await.unwrap();
+
+    let mut first = make_task(addr, &tmp, "setup.exe");
+    let mut second = make_task(addr, &tmp, "setup.exe");
+    let (_tx1, rx1) = tokio::sync::watch::channel(DownloadControl::Run);
+    let (_tx2, rx2) = tokio::sync::watch::channel(DownloadControl::Run);
+
+    let (r1, r2) = tokio::join!(
+        engine.download(&mut first, rx1, None),
+        engine.download(&mut second, rx2, None)
+    );
+    r1.expect("first download");
+    r2.expect("second download");
+
+    assert_eq!(tokio::fs::read(&existing).await.unwrap(), b"user data");
+    assert_ne!(first.file_name, "setup.exe");
+    assert_ne!(second.file_name, "setup.exe");
+    assert_ne!(first.file_name, second.file_name);
+    for task in [&first, &second] {
+        assert!(
+            task.file_name == "setup (1).exe" || task.file_name == "setup (2).exe",
+            "unexpected name {}",
+            task.file_name
+        );
+        let bytes = tokio::fs::read(tmp.path().join(&task.file_name)).await.unwrap();
+        assert_eq!(bytes, payload);
+    }
+
+    server_handle.abort();
+}
+
+/// Serves `payload`; the first `fail_first` GETs answer 503.
+async fn spawn_flaky_server(
+    payload: Vec<u8>,
+    fail_first: usize,
+) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let gets = Arc::new(AtomicUsize::new(0));
+    let gets_for_route = gets.clone();
+    let payload = Arc::new(payload);
+    let app = Router::new().route(
+        "/file",
+        any(move |method: Method| {
+            let gets = gets_for_route.clone();
+            let payload = payload.clone();
+            async move {
+                if method == Method::HEAD {
+                    // Complete HEAD answer, so the engine does not probe with an extra GET.
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_LENGTH, payload.len().to_string())
+                        .header(header::ACCEPT_RANGES, "none")
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                if gets.fetch_add(1, Ordering::SeqCst) < fail_first {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, payload.len().to_string())
+                    .body(Body::from(payload.as_ref().clone()))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, gets, handle)
+}
+
+fn spawn_queue_with_fast_retries(engine: Arc<DownloadEngine>) -> crate::queue::QueueHandle {
+    let (mut manager, handle) = QueueManager::new(engine, 1, 16);
+    manager.set_retry_base_delay(Duration::from_millis(10));
+    tokio::spawn(manager.run());
+    handle
+}
+
+async fn wait_for_state(
+    handle: &crate::queue::QueueHandle,
+    id: Uuid,
+    want: impl Fn(&TaskState) -> bool,
+    what: &str,
+) -> TaskState {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(state) = handle.get_task_state(id).await {
+            if want(&state) {
+                return state;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn transient_failures_are_retried_automatically_up_to_max_retries() {
+    let payload = make_payload(48 * 1024);
+    let config = DownloadConfig {
+        max_connections_per_task: 1,
+        ..Default::default()
+    };
+
+    // Two 503s, then success: completes on its own with retry_count == 2.
+    let (addr, gets, server) = spawn_flaky_server(payload.clone(), 2).await;
+    let engine = Arc::new(DownloadEngine::new(config.clone()).expect("engine"));
+    let handle = spawn_queue_with_fast_retries(engine.clone());
+    let tmp = TempDir::new().unwrap();
+    let task = make_task(addr, &tmp, "flaky.bin");
+    let id = task.id;
+    handle.enqueue(task).await.unwrap();
+
+    wait_for_state(&handle, id, |s| *s == TaskState::Completed, "retried task to complete").await;
+    let done = handle.get_task(id).await.unwrap();
+    assert_eq!(done.retry_count, 2);
+    assert_eq!(gets.load(Ordering::SeqCst), 3);
+    assert_eq!(tokio::fs::read(tmp.path().join("flaky.bin")).await.unwrap(), payload);
+    handle.shutdown().await.unwrap();
+    server.abort();
+
+    // Always 503 with max_retries = 1: one retry, then it stays Failed.
+    let (addr, gets, server) = spawn_flaky_server(payload, usize::MAX).await;
+    let handle = spawn_queue_with_fast_retries(engine);
+    let mut task = make_task(addr, &tmp, "down.bin");
+    task.max_retries = 1;
+    let id = task.id;
+    handle.enqueue(task).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while gets.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "retry never happened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await; // room for a wrongful extra retry
+    let state = handle.get_task_state(id).await.unwrap();
+    assert!(matches!(state, TaskState::Failed { .. }), "got {state:?}");
+    assert_eq!(gets.load(Ordering::SeqCst), 2, "exactly one automatic retry");
+    assert_eq!(handle.get_task(id).await.unwrap().retry_count, 1);
+    handle.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn permanent_failures_are_not_retried() {
+    let app = Router::new().route(
+        "/file",
+        any(|method: Method| async move {
+            if method == Method::HEAD {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, "1024")
+                    .body(Body::empty())
+                    .unwrap()
+            } else {
+                StatusCode::FORBIDDEN.into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let engine = Arc::new(DownloadEngine::new(DownloadConfig::default()).expect("engine"));
+    let handle = spawn_queue_with_fast_retries(engine);
+    let tmp = TempDir::new().unwrap();
+    let task = make_task(addr, &tmp, "forbidden.bin");
+    let id = task.id;
+    handle.enqueue(task).await.unwrap();
+
+    wait_for_state(&handle, id, |s| matches!(s, TaskState::Failed { .. }), "403 to fail").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(matches!(handle.get_task_state(id).await, Some(TaskState::Failed { .. })));
+    assert_eq!(handle.get_task(id).await.unwrap().retry_count, 0);
+    handle.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn resume_sent_right_after_pause_is_not_lost() {
+    let payload = make_payload(64 * 1024);
+    let mut state = MockServerState::new(payload.clone(), "\"pause-race\"");
+    state.chunk_delay = Some(Duration::from_millis(20));
+    let (addr, server) = spawn_mock_server(state).await;
+
+    let config = DownloadConfig {
+        max_connections_per_task: 1,
+        ..Default::default()
+    };
+    let engine = Arc::new(DownloadEngine::new(config).expect("engine"));
+    let handle = QueueManager::spawn(engine, 1, 16);
+    let tmp = TempDir::new().unwrap();
+    let task = make_task(addr, &tmp, "race.bin");
+    let id = task.id;
+    handle.enqueue(task).await.unwrap();
+
+    wait_for_state(&handle, id, |s| *s == TaskState::Downloading, "download to start").await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Back to back, as a double click on pause/resume would send them: the worker is
+    // still stopping when `resume` arrives.
+    handle.pause(id).await.unwrap();
+    handle.resume(id).await.unwrap();
+
+    wait_for_state(&handle, id, |s| *s == TaskState::Completed, "resumed task to complete").await;
+    assert_eq!(tokio::fs::read(tmp.path().join("race.bin")).await.unwrap(), payload);
+    handle.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn checksum_is_verified_and_a_mismatch_fails_and_resets_progress() {
+    use sha2::Digest;
+
+    let payload = make_payload(40 * 1024);
+    let state = MockServerState::new(payload.clone(), "\"checksum\"");
+    let (addr, server) = spawn_mock_server(state).await;
+    let engine = DownloadEngine::new(DownloadConfig::default()).expect("engine");
+    let tmp = TempDir::new().unwrap();
+
+    let digest: String = sha2::Sha256::digest(&payload)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+
+    // Matching checksum, in an alternative spelling (algorithm name with dash, `=`, upper case).
+    let mut ok_task = make_task(addr, &tmp, "good.bin");
+    ok_task.checksum = Some(format!("SHA-256={digest}"));
+    let (_tx, rx) = tokio::sync::watch::channel(DownloadControl::Run);
+    engine.download(&mut ok_task, rx, None).await.expect("checksum matches");
+    assert_eq!(ok_task.state, TaskState::Completed);
+
+    // Wrong checksum: fails, is not retried as transient, and progress is reset so that a
+    // resume downloads the file again rather than re-checking the same bytes.
+    let mut bad_task = make_task(addr, &tmp, "bad.bin");
+    bad_task.checksum = Some(format!("sha256:{}", "0".repeat(64)));
+    let (_tx, rx) = tokio::sync::watch::channel(DownloadControl::Run);
+    let err = engine.download(&mut bad_task, rx, None).await.expect_err("mismatch");
+    assert!(matches!(err, DownloadError::ChecksumMismatch { .. }), "got {err:?}");
+    assert!(!err.is_transient());
+    assert!(matches!(bad_task.state, TaskState::Failed { .. }));
+    assert_eq!(bad_task.downloaded_bytes, 0);
+    assert!(bad_task.chunks.iter().all(|c| c.downloaded_bytes == 0 && !c.completed));
+
+    // An unsupported algorithm is skipped instead of failing a good download.
+    let mut md5_task = make_task(addr, &tmp, "md5.bin");
+    md5_task.checksum = Some("md5:d41d8cd98f00b204e9800998ecf8427e".to_string());
+    let (_tx, rx) = tokio::sync::watch::channel(DownloadControl::Run);
+    engine.download(&mut md5_task, rx, None).await.expect("unknown algorithm is skipped");
+    assert_eq!(md5_task.state, TaskState::Completed);
+
+    server.abort();
 }

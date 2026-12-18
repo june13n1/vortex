@@ -456,6 +456,42 @@ async fn load_dir_with_tempdir_loads_only_js_files() {
 }
 
 #[tokio::test]
+async fn load_dir_skips_invalid_plugins_instead_of_failing() {
+    let temp = tempfile::tempdir().expect("create tempdir");
+    tokio::fs::write(
+        temp.path().join("good.js"),
+        r#"
+        const PLUGIN_META = {
+            id: "good",
+            name: "Good",
+            version: "0.1.0",
+            supported_domains: ["good.example"]
+        };
+        function resolve(url) {
+            return { kind: "unavailable", data: { reason: "good" } };
+        }
+        "#,
+    )
+    .await
+    .unwrap();
+    // Syntax error, and a script with no PLUGIN_META: both must be skipped, not fatal.
+    tokio::fs::write(temp.path().join("broken.js"), "const PLUGIN_META = {")
+        .await
+        .unwrap();
+    tokio::fs::write(temp.path().join("nometa.js"), "function resolve(url) { return null; }")
+        .await
+        .unwrap();
+
+    let host = JsPluginHost::new().unwrap();
+    let loaded = host
+        .load_dir(temp.path())
+        .await
+        .expect("one bad plugin must not abort loading the directory");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, "good");
+}
+
+#[tokio::test]
 async fn sandbox_enforces_memory_limit() {
     let config = SandboxConfig {
         memory_limit_bytes: 2 * 1024 * 1024, // 2 MiB

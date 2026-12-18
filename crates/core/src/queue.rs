@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
@@ -53,7 +54,11 @@ enum InternalEvent {
     WorkerFinished {
         task_id: TaskId,
         task: DownloadTask,
+        /// The worker failed with an error worth retrying (network, 5xx, 429, ...).
+        transient_failure: bool,
     },
+    /// Backoff for an automatic retry elapsed; put the task back in line.
+    RetryDue(TaskId),
 }
 
 struct ManagedTask {
@@ -61,7 +66,14 @@ struct ManagedTask {
     control_tx: Option<watch::Sender<DownloadControl>>,
     task_limiter: Option<Arc<TokenBucketLimiter>>,
     active: bool,
+    /// `resume` arrived while the worker was still stopping after a pause/cancel;
+    /// re-queue the task as soon as that worker exits instead of dropping the request.
+    resume_after_stop: bool,
 }
+
+/// Default base delay for automatic retries; attempt `n` waits `base * 2^(n-1)`.
+pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// Cloneable handle for interacting with a running [`QueueManager`].
 #[derive(Clone, Debug)]
@@ -214,6 +226,7 @@ pub struct QueueManager {
     active_workers: usize,
     shutting_down: bool,
     shutdown_waiters: Vec<oneshot::Sender<Result<(), DownloadError>>>,
+    retry_base_delay: Duration,
 }
 
 impl QueueManager {
@@ -248,6 +261,7 @@ impl QueueManager {
             active_workers: 0,
             shutting_down: false,
             shutdown_waiters: Vec::new(),
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
         };
 
         let handle = QueueHandle {
@@ -258,6 +272,11 @@ impl QueueManager {
         };
 
         (manager, handle)
+    }
+
+    /// Overrides the base delay between automatic retries of transiently failed tasks.
+    pub fn set_retry_base_delay(&mut self, delay: Duration) {
+        self.retry_base_delay = delay;
     }
 
     /// Spawns the [`QueueManager`] loop onto the current Tokio runtime and returns its [`QueueHandle`].
@@ -301,12 +320,22 @@ impl QueueManager {
                                 entry.task = snapshot;
                             }
                         }
-                        Some(InternalEvent::WorkerFinished { task_id, task }) => {
+                        Some(InternalEvent::WorkerFinished { task_id, task, transient_failure }) => {
                             self.active_workers = self.active_workers.saturating_sub(1);
+                            let mut resume_after_stop = false;
                             if let Some(entry) = self.tasks.get_mut(&task_id) {
                                 entry.task = task;
                                 entry.active = false;
                                 entry.control_tx = None;
+                                resume_after_stop = std::mem::take(&mut entry.resume_after_stop);
+                            }
+
+                            if !self.shutting_down {
+                                if resume_after_stop {
+                                    self.requeue_after_stop(task_id).await;
+                                } else if transient_failure {
+                                    self.schedule_retry(task_id).await;
+                                }
                             }
 
                             if self.shutting_down {
@@ -321,11 +350,91 @@ impl QueueManager {
                                 }
                             }
                         }
+                        Some(InternalEvent::RetryDue(task_id)) => {
+                            if !self.shutting_down {
+                                let due = self.tasks.get(&task_id).is_some_and(|entry| {
+                                    !entry.active && entry.task.state == TaskState::Queued
+                                });
+                                if due && !self.pending_queue.contains(&task_id) {
+                                    self.pending_queue.push(task_id);
+                                    self.dispatch_pending().await;
+                                }
+                            }
+                        }
                         None => break,
                     }
                 }
             }
         }
+    }
+
+    /// Re-queues a task whose `resume` arrived while its worker was still stopping.
+    async fn requeue_after_stop(&mut self, task_id: TaskId) {
+        let Some(entry) = self.tasks.get_mut(&task_id) else {
+            return;
+        };
+        if !matches!(entry.task.state, TaskState::Paused | TaskState::Cancelled) {
+            return; // finished or failed meanwhile; nothing to resume
+        }
+        let previous = entry.task.state.clone();
+        entry.task.state = TaskState::Queued;
+        entry.task.updated_at = Utc::now();
+        let snapshot = entry.task.clone();
+        if !self.pending_queue.contains(&task_id) {
+            self.pending_queue.push(task_id);
+        }
+        self.persist_task(&snapshot).await;
+        self.emit_event(DomainEvent::TaskStateChanged {
+            task_id,
+            previous,
+            current: TaskState::Queued,
+        })
+        .await;
+    }
+
+    /// Puts a transiently failed task back in line after an exponential backoff,
+    /// up to `max_retries` attempts.
+    async fn schedule_retry(&mut self, task_id: TaskId) {
+        let Some(entry) = self.tasks.get_mut(&task_id) else {
+            return;
+        };
+        if !matches!(entry.task.state, TaskState::Failed { .. })
+            || entry.task.retry_count >= entry.task.max_retries
+        {
+            return;
+        }
+        entry.task.retry_count += 1;
+        let attempt = entry.task.retry_count;
+        let previous = entry.task.state.clone();
+        entry.task.state = TaskState::Queued;
+        entry.task.updated_at = Utc::now();
+        let snapshot = entry.task.clone();
+
+        let delay = self
+            .retry_base_delay
+            .saturating_mul(1u32 << (attempt - 1).min(16))
+            .min(MAX_RETRY_DELAY);
+        tracing::info!(
+            task_id = %task_id,
+            attempt,
+            max_retries = snapshot.max_retries,
+            delay_ms = delay.as_millis() as u64,
+            "scheduling automatic retry after transient failure"
+        );
+
+        self.persist_task(&snapshot).await;
+        self.emit_event(DomainEvent::TaskStateChanged {
+            task_id,
+            previous,
+            current: TaskState::Queued,
+        })
+        .await;
+
+        let internal_tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = internal_tx.send(InternalEvent::RetryDue(task_id)).await;
+        });
     }
 
     async fn handle_command(&mut self, cmd: QueueCommand) {
@@ -371,6 +480,7 @@ impl QueueManager {
                         control_tx: None,
                         task_limiter: None,
                         active: false,
+                        resume_after_stop: false,
                     },
                 );
                 self.pending_queue.push(task_id);
@@ -425,6 +535,7 @@ impl QueueManager {
         };
 
         if entry.active {
+            entry.resume_after_stop = false;
             if let Some(tx) = &entry.control_tx {
                 let _ = tx.send(DownloadControl::Pause);
             }
@@ -464,6 +575,15 @@ impl QueueManager {
         };
 
         if entry.active {
+            // A pause/cancel sent earlier may still be stopping this worker; if so, the
+            // worker will exit Paused/Cancelled and this resume would be lost. Remember it.
+            let stopping = entry
+                .control_tx
+                .as_ref()
+                .is_some_and(|tx| *tx.borrow() != DownloadControl::Run);
+            if stopping {
+                entry.resume_after_stop = true;
+            }
             return Ok(());
         }
 
@@ -474,6 +594,10 @@ impl QueueManager {
             | TaskState::Cancelled
             | TaskState::Pending => {
                 let previous = entry.task.state.clone();
+                if matches!(previous, TaskState::Failed { .. }) {
+                    // A manual resume starts a fresh round of automatic retries.
+                    entry.task.retry_count = 0;
+                }
                 entry.task.state = TaskState::Queued;
                 entry.task.updated_at = Utc::now();
                 let snapshot = entry.task.clone();
@@ -501,6 +625,7 @@ impl QueueManager {
         };
 
         if entry.active {
+            entry.resume_after_stop = false;
             if let Some(tx) = &entry.control_tx {
                 let _ = tx.send(DownloadControl::Cancel);
             }
@@ -580,7 +705,7 @@ impl QueueManager {
 
             tokio::spawn(async move {
                 let (snap_tx, mut snap_rx) = mpsc::channel(16);
-                {
+                let transient_failure = {
                     let dl_fut = engine.download_with_snapshots(
                         &mut task_for_worker,
                         control_rx,
@@ -591,7 +716,9 @@ impl QueueManager {
 
                     loop {
                         tokio::select! {
-                            _res = &mut dl_fut => break,
+                            res = &mut dl_fut => {
+                                break res.as_ref().err().is_some_and(DownloadError::is_transient);
+                            }
                             maybe_snap = snap_rx.recv() => {
                                 if let Some(snap) = maybe_snap {
                                     let _ = internal_tx.try_send(InternalEvent::TaskSnapshot(snap));
@@ -599,7 +726,7 @@ impl QueueManager {
                             }
                         }
                     }
-                }
+                };
 
                 active_count.fetch_sub(1, Ordering::SeqCst);
                 drop(permit);
@@ -608,6 +735,7 @@ impl QueueManager {
                     .send(InternalEvent::WorkerFinished {
                         task_id,
                         task: task_for_worker,
+                        transient_failure,
                     })
                     .await;
             });

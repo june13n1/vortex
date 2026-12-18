@@ -381,6 +381,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_ended_chunk_of_unknown_size_download_round_trips() {
+        let storage = SqliteStorage::open_in_memory().expect("open in-memory db");
+        let mut task = sample_task(None, "stream.bin", TaskState::Downloading);
+        task.total_bytes = None;
+        task.downloaded_bytes = 4096;
+        task.chunks = vec![ChunkInfo {
+            index: 0,
+            start_byte: 0,
+            end_byte: u64::MAX, // what the engine uses when Content-Length is unknown
+            downloaded_bytes: 4096,
+            completed: false,
+            etag: None,
+        }];
+
+        storage
+            .upsert_task(&task)
+            .await
+            .expect("upsert of open-ended chunk must not overflow");
+        let reloaded = storage.get_task(task.id).await.unwrap().unwrap();
+        assert_eq!(reloaded.chunks, task.chunks);
+    }
+
+    #[tokio::test]
+    async fn one_bad_progress_row_does_not_discard_the_rest_of_the_batch() {
+        let storage = SqliteStorage::open_in_memory().expect("open in-memory db");
+        let good = sample_task(None, "good.bin", TaskState::Downloading);
+        let bad = sample_task(None, "bad.bin", TaskState::Downloading);
+        storage.upsert_task(&good).await.unwrap();
+        storage.upsert_task(&bad).await.unwrap();
+
+        let chunk = |downloaded_bytes| ChunkInfo {
+            index: 0,
+            start_byte: 0,
+            end_byte: 2047,
+            downloaded_bytes,
+            completed: false,
+            etag: None,
+        };
+        storage
+            .apply_progress_batch(vec![
+                ProgressUpdate {
+                    task_id: bad.id,
+                    // Does not fit SQLite's signed integer: this row must fail on its own.
+                    downloaded_bytes: u64::MAX - 1,
+                    chunks: vec![chunk(u64::MAX - 1)],
+                },
+                ProgressUpdate {
+                    task_id: good.id,
+                    downloaded_bytes: 1500,
+                    chunks: vec![chunk(1500)],
+                },
+            ])
+            .await
+            .expect("batch commits despite one bad row");
+
+        let good_reloaded = storage.get_task(good.id).await.unwrap().unwrap();
+        assert_eq!(good_reloaded.downloaded_bytes, 1500);
+        assert_eq!(good_reloaded.chunks[0].downloaded_bytes, 1500);
+
+        // The failed row is rolled back to its previous, consistent state.
+        let bad_reloaded = storage.get_task(bad.id).await.unwrap().unwrap();
+        assert_eq!(bad_reloaded.downloaded_bytes, bad.downloaded_bytes);
+        assert_eq!(bad_reloaded.chunks, bad.chunks);
+    }
+
+    #[tokio::test]
     async fn progress_batcher_coalesces_and_flushes_explicitly() {
         let storage = SqliteStorage::open_in_memory().expect("open in-memory db");
         let task = sample_task(None, "batch.bin", TaskState::Downloading);

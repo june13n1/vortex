@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use url::Url;
 use uuid::Uuid;
 use vortex_core::{
@@ -151,35 +151,24 @@ impl SqliteStorage {
         }
 
         self.run_blocking(move |conn| {
-            let tx = conn.transaction()?;
+            let mut tx = conn.transaction()?;
             let now = Utc::now().to_rfc3339();
 
             for update in updates {
-                let task_id_str = update.task_id.to_string();
-                let downloaded_i64 = u64_to_i64(update.downloaded_bytes)?;
-
-                let affected = {
-                    let mut stmt = tx.prepare_cached(
-                        "UPDATE tasks SET downloaded_bytes = ?2, updated_at = ?3 WHERE id = ?1",
-                    )?;
-                    stmt.execute(params![task_id_str, downloaded_i64, now])?
-                };
-
-                if affected == 0 {
-                    tracing::debug!(
-                        task_id = %update.task_id,
-                        "skipping progress batch entry for missing task"
-                    );
-                    continue;
+                // One savepoint per task: a row that fails (bad data, constraint) is rolled
+                // back on its own instead of discarding every other task's progress in the batch.
+                let sp = tx.savepoint()?;
+                match apply_progress_update(&sp, &update, &now) {
+                    Ok(()) => sp.commit()?,
+                    Err(err) => {
+                        tracing::warn!(
+                            task_id = %update.task_id,
+                            error = %err,
+                            "skipping progress batch entry that failed to apply"
+                        );
+                        // Dropping `sp` rolls back only this task's changes.
+                    }
                 }
-
-                {
-                    let mut del_stmt =
-                        tx.prepare_cached("DELETE FROM chunks WHERE task_id = ?1")?;
-                    del_stmt.execute(params![task_id_str])?;
-                }
-
-                insert_task_chunks(&tx, &task_id_str, &update.chunks)?;
             }
 
             tx.commit()?;
@@ -610,8 +599,39 @@ pub(crate) fn map_sqlite_to_storage_error(err: rusqlite::Error) -> StorageError 
     }
 }
 
+fn apply_progress_update(
+    tx: &Connection,
+    update: &ProgressUpdate,
+    now: &str,
+) -> Result<(), DbError> {
+    let task_id_str = update.task_id.to_string();
+    let downloaded_i64 = u64_to_i64(update.downloaded_bytes)?;
+
+    let affected = {
+        let mut stmt = tx.prepare_cached(
+            "UPDATE tasks SET downloaded_bytes = ?2, updated_at = ?3 WHERE id = ?1",
+        )?;
+        stmt.execute(params![task_id_str, downloaded_i64, now])?
+    };
+
+    if affected == 0 {
+        tracing::debug!(
+            task_id = %update.task_id,
+            "skipping progress batch entry for missing task"
+        );
+        return Ok(());
+    }
+
+    {
+        let mut del_stmt = tx.prepare_cached("DELETE FROM chunks WHERE task_id = ?1")?;
+        del_stmt.execute(params![task_id_str])?;
+    }
+
+    insert_task_chunks(tx, &task_id_str, &update.chunks)
+}
+
 fn insert_task_chunks(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     task_id: &str,
     chunks: &[ChunkInfo],
 ) -> Result<(), DbError> {
@@ -628,7 +648,7 @@ fn insert_task_chunks(
     for chunk in chunks {
         let chunk_index_i64 = i64::from(chunk.index);
         let start_i64 = u64_to_i64(chunk.start_byte)?;
-        let end_i64 = u64_to_i64(chunk.end_byte)?;
+        let end_i64 = encode_end_byte(chunk.end_byte)?;
         let downloaded_i64 = u64_to_i64(chunk.downloaded_bytes)?;
         stmt.execute(params![
             task_id,
@@ -734,6 +754,26 @@ fn decode_state(kind: &str, detail: Option<String>) -> Result<TaskState, DbError
         other => Err(DbError::InvalidData(format!(
             "unknown task state_kind '{other}'"
         ))),
+    }
+}
+
+/// Stored `end_byte` for an open-ended chunk (unknown total size, `u64::MAX` in memory).
+/// SQLite integers are signed 64-bit, so `u64::MAX` itself cannot be stored.
+const OPEN_ENDED_END_BYTE: i64 = -1;
+
+fn encode_end_byte(value: u64) -> Result<i64, DbError> {
+    if value == u64::MAX {
+        Ok(OPEN_ENDED_END_BYTE)
+    } else {
+        u64_to_i64(value)
+    }
+}
+
+fn decode_end_byte(value: i64) -> Result<u64, DbError> {
+    if value == OPEN_ENDED_END_BYTE {
+        Ok(u64::MAX)
+    } else {
+        i64_to_u64(value, "chunks.end_byte")
     }
 }
 
@@ -893,7 +933,7 @@ impl RawChunkRow {
         Ok(ChunkInfo {
             index: i64_to_u32(self.chunk_index, "chunks.chunk_index")?,
             start_byte: i64_to_u64(self.start_byte, "chunks.start_byte")?,
-            end_byte: i64_to_u64(self.end_byte, "chunks.end_byte")?,
+            end_byte: decode_end_byte(self.end_byte)?,
             downloaded_bytes: i64_to_u64(self.downloaded_bytes, "chunks.downloaded_bytes")?,
             completed: self.completed,
             etag: self.etag,

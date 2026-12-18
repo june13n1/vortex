@@ -11,6 +11,12 @@ async fn main() -> anyhow::Result<()> {
 
     let config = DaemonConfig::from_env()?;
     let bind_addr = config.bind_addr;
+    let token_was_configured = config.api_token.is_some();
+    let token_path = config
+        .db_path
+        .parent()
+        .map(|dir| dir.join("vortex-api.token"))
+        .unwrap_or_else(|| "vortex-api.token".into());
 
     tracing::info!(
         bind_addr = %bind_addr,
@@ -21,6 +27,15 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let service = DaemonService::start(config).await?;
+    if !token_was_configured {
+        // A generated token is only useful if clients can read it: store it next to the
+        // database (inside the user's own profile by default) instead of logging it.
+        std::fs::write(&token_path, service.api_token())?;
+        tracing::info!(
+            token_file = %token_path.display(),
+            "API token written; clients must send it as `Authorization: Bearer <token>`"
+        );
+    }
     let api_state = service.api_state();
 
     let serve_result = vortex_api::serve(bind_addr, api_state, async {
