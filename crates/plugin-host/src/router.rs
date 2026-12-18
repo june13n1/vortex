@@ -157,15 +157,28 @@ impl JsPluginHost {
 
         js_files.sort();
 
+        // One unreadable or invalid plugin must not take the whole daemon down: skip it,
+        // log why, and keep loading the rest.
         let mut loaded = Vec::with_capacity(js_files.len());
         for path in js_files {
-            let source = tokio::fs::read_to_string(&path).await?;
             let label = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("plugin.js");
-            let meta = self.load_script(label, source).await?;
-            loaded.push(meta);
+                .unwrap_or("plugin.js")
+                .to_string();
+            let source = match tokio::fs::read_to_string(&path).await {
+                Ok(source) => source,
+                Err(err) => {
+                    tracing::warn!(plugin = %label, error = %err, "skipping unreadable plugin");
+                    continue;
+                }
+            };
+            match self.load_script(&label, source).await {
+                Ok(meta) => loaded.push(meta),
+                Err(err) => {
+                    tracing::warn!(plugin = %label, error = %err, "skipping invalid plugin");
+                }
+            }
         }
 
         Ok(loaded)

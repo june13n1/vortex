@@ -362,15 +362,26 @@ impl DaemonService {
         Ok(())
     }
 
-    async fn wait_for_queue_removal(&self, id: TaskId) {
-        for _ in 0..50 {
-            match self.queue.get_task_state(id).await {
-                None
-                | Some(TaskState::Cancelled)
-                | Some(TaskState::Completed)
-                | Some(TaskState::Paused)
-                | Some(TaskState::Failed { .. }) => break,
-                Some(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+    /// Removes a cancelled task from the queue once its worker has really exited.
+    ///
+    /// The reported state can already read `Cancelled` while the worker is still writing
+    /// its final state to storage. Deleting the row before that write lands would let the
+    /// write bring the task back, so keep retrying until the queue lets go of it, and
+    /// report a retryable conflict (leaving the row alone) if the worker is too slow.
+    async fn remove_from_queue_when_stopped(&self, id: TaskId) -> Result<(), ApiError> {
+        let deadline = tokio::time::Instant::now() + DELETE_STOP_TIMEOUT;
+        loop {
+            match self.queue.remove(id).await {
+                Ok(()) | Err(DownloadError::TaskNotFound(_)) => return Ok(()),
+                Err(DownloadError::InvalidState(_)) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(DownloadError::InvalidState(_)) => {
+                    return Err(ApiError::Conflict(format!(
+                        "task {id} is still stopping; retry the delete shortly"
+                    )));
+                }
+                Err(err) => return Err(map_download_error(err)),
             }
         }
     }
@@ -636,8 +647,7 @@ impl ApiService for DaemonService {
                 }
                 Err(err) => return Err(map_download_error(err)),
             }
-            self.wait_for_queue_removal(id).await;
-            let _ = self.queue.remove(id).await;
+            self.remove_from_queue_when_stopped(id).await?;
         }
 
         self.batched_storage
@@ -1011,6 +1021,9 @@ fn choose_file_name(
         .or_else(|| infer_file_name(source_url))
         .unwrap_or_else(|| "download.bin".to_string())
 }
+
+/// How long a delete waits for the cancelled task's worker to exit.
+const DELETE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn map_download_error(err: DownloadError) -> ApiError {
     match err {

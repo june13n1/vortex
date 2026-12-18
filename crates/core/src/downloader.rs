@@ -64,7 +64,10 @@ struct ProbeResult {
 #[derive(Debug)]
 struct WorkerProgress {
     chunk_index: usize,
+    /// Bytes written (drives UI progress and speed).
     downloaded_bytes: u64,
+    /// Bytes synced to disk (the only value safe to persist as a resume offset).
+    durable_bytes: u64,
     completed: bool,
 }
 
@@ -348,6 +351,7 @@ impl DownloadEngine {
         send_snapshot(snapshot_tx, task);
 
         if probe.total_bytes == Some(0) {
+            self.verify_checksum(task, &dest_path, snapshot_tx).await?;
             self.transition_state(task, TaskState::Completed).await;
             send_snapshot(snapshot_tx, task);
             return Ok(());
@@ -358,6 +362,7 @@ impl DownloadEngine {
 
         if task.chunks.iter().all(|c| c.completed) {
             self.emit_progress(task, 0).await;
+            self.verify_checksum(task, &dest_path, snapshot_tx).await?;
             self.transition_state(task, TaskState::Completed).await;
             send_snapshot(snapshot_tx, task);
             return Ok(());
@@ -436,8 +441,54 @@ impl DownloadEngine {
         task.updated_at = Utc::now();
         self.persist_task(task).await;
         self.emit_progress(task, 0).await;
+        self.verify_checksum(task, &dest_path, snapshot_tx).await?;
         self.transition_state(task, TaskState::Completed).await;
         send_snapshot(snapshot_tx, task);
+        Ok(())
+    }
+
+    /// Verifies the finished file against `task.checksum` (if any), passing through
+    /// [`TaskState::Verifying`].
+    ///
+    /// Accepted formats: `sha256:<hex>`, `sha512:<hex>` (also `=`-separated, any case,
+    /// `sha-256` spelling) and bare 64/128-digit hex. Other algorithms are logged and skipped rather than
+    /// failing the download. On mismatch every chunk is reset, so a resume re-downloads the
+    /// file in place instead of re-checking the same bad bytes forever.
+    async fn verify_checksum(
+        &self,
+        task: &mut DownloadTask,
+        dest_path: &Path,
+        snapshot_tx: &Option<mpsc::Sender<DownloadTask>>,
+    ) -> Result<(), DownloadError> {
+        let Some(raw) = task.checksum.clone() else {
+            return Ok(());
+        };
+        let Some((algorithm, expected)) = parse_checksum(&raw) else {
+            warn!(task_id = %task.id, checksum = %raw, "unsupported checksum format; skipping verification");
+            return Ok(());
+        };
+
+        self.transition_state(task, TaskState::Verifying).await;
+        send_snapshot(snapshot_tx, task);
+
+        let path = dest_path.to_path_buf();
+        let actual = tokio::task::spawn_blocking(move || hash_file(&path, algorithm))
+            .await
+            .map_err(|err| DownloadError::WorkerFailed(err.to_string()))??;
+
+        if actual != expected {
+            for chunk in &mut task.chunks {
+                chunk.downloaded_bytes = 0;
+                chunk.completed = false;
+            }
+            task.downloaded_bytes = 0;
+            return Err(DownloadError::ChecksumMismatch {
+                algorithm: algorithm.name().to_string(),
+                expected,
+                actual,
+            });
+        }
+        debug!(task_id = %task.id, algorithm = algorithm.name(), "checksum verified");
         Ok(())
     }
 
@@ -470,6 +521,13 @@ impl DownloadEngine {
         let (progress_tx, mut progress_rx) = mpsc::channel::<WorkerProgress>(256);
         let (abort_tx, abort_rx) = watch::channel(false);
         let mut join_set = JoinSet::new();
+
+        // Per chunk: bytes synced to disk (what may be persisted), and whether its worker
+        // has returned. After a worker returns, its final chunk is authoritative, so any
+        // progress message still queued from it is stale and must be ignored.
+        let mut durable: Vec<u64> = task.chunks.iter().map(|c| c.downloaded_bytes).collect();
+        let mut finished = vec![false; task.chunks.len()];
+        let spawned: Vec<usize> = pending_chunks.iter().map(|c| c.index as usize).collect();
 
         for chunk in pending_chunks {
             let worker_ctx = ChunkWorkerContext {
@@ -506,6 +564,9 @@ impl DownloadEngine {
                         Some(Ok((final_chunk, res))) => {
                             let idx = final_chunk.index as usize;
                             if idx < task.chunks.len() {
+                                // Workers sync before returning, so the final chunk is durable.
+                                durable[idx] = final_chunk.downloaded_bytes;
+                                finished[idx] = true;
                                 task.chunks[idx] = final_chunk.clone();
                             }
                             task.downloaded_bytes = task.chunks.iter().map(|c| c.downloaded_bytes).sum();
@@ -547,9 +608,11 @@ impl DownloadEngine {
                 maybe_prog = progress_rx.recv() => {
                     match maybe_prog {
                         Some(prog) => {
-                            if prog.chunk_index < task.chunks.len() {
-                                task.chunks[prog.chunk_index].downloaded_bytes = prog.downloaded_bytes;
-                                task.chunks[prog.chunk_index].completed = prog.completed;
+                            let idx = prog.chunk_index;
+                            if idx < task.chunks.len() && !finished[idx] {
+                                task.chunks[idx].downloaded_bytes = prog.downloaded_bytes;
+                                task.chunks[idx].completed = prog.completed;
+                                durable[idx] = prog.durable_bytes;
                             }
                             task.downloaded_bytes = task.chunks.iter().map(|c| c.downloaded_bytes).sum();
                             task.updated_at = Utc::now();
@@ -572,7 +635,7 @@ impl DownloadEngine {
                             }
 
                             if last_persist.elapsed() >= self.config.persist_interval {
-                                self.persist_chunks(task).await;
+                                self.persist_durable_chunks(task, &durable, &finished).await;
                                 last_persist = Instant::now();
                             }
                         }
@@ -583,12 +646,14 @@ impl DownloadEngine {
             }
 
             if join_set.is_empty() {
-                while let Ok(prog) = progress_rx.try_recv() {
-                    if prog.chunk_index < task.chunks.len()
-                        && prog.downloaded_bytes > task.chunks[prog.chunk_index].downloaded_bytes
-                    {
-                        task.chunks[prog.chunk_index].downloaded_bytes = prog.downloaded_bytes;
-                        task.chunks[prog.chunk_index].completed = prog.completed;
+                // Every worker has returned; leftover progress messages are stale.
+                while progress_rx.try_recv().is_ok() {}
+                // A worker that panicked never returned its chunk: fall back to the last
+                // offset known to be on disk.
+                for &idx in &spawned {
+                    if idx < task.chunks.len() && !finished[idx] {
+                        task.chunks[idx].downloaded_bytes = durable[idx];
+                        task.chunks[idx].completed = false;
                     }
                 }
                 task.downloaded_bytes = task.chunks.iter().map(|c| c.downloaded_bytes).sum();
@@ -814,6 +879,29 @@ impl DownloadEngine {
         }
     }
 
+    /// Persists chunk progress using only bytes known to be synced to disk.
+    async fn persist_durable_chunks(&self, task: &DownloadTask, durable: &[u64], finished: &[bool]) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        let mut chunks = task.chunks.clone();
+        for (idx, chunk) in chunks.iter_mut().enumerate() {
+            if finished.get(idx).copied().unwrap_or(true) {
+                continue;
+            }
+            if let Some(&synced) = durable.get(idx) {
+                if synced < chunk.downloaded_bytes {
+                    chunk.downloaded_bytes = synced;
+                    chunk.completed = false;
+                }
+            }
+        }
+        let downloaded: u64 = chunks.iter().map(|c| c.downloaded_bytes).sum();
+        if let Err(err) = storage.update_task_chunks(task.id, chunks, downloaded).await {
+            warn!(task_id = %task.id, error = %err, "failed to persist chunk progress");
+        }
+    }
+
     async fn persist_chunks(&self, task: &DownloadTask) {
         if let Some(storage) = &self.storage {
             if let Err(err) = storage
@@ -924,9 +1012,70 @@ async fn download_chunk_inner(
     let mut file = OpenOptions::new().write(true).open(&ctx.dest_path).await?;
     file.seek(SeekFrom::Start(seek_offset)).await?;
 
+    // Bytes known to be on stable storage. Only this value may be persisted as progress:
+    // reporting bytes still sitting in the OS cache would let a crash or power loss turn a
+    // later resume into a file with zero-filled holes.
+    let mut durable_bytes = chunk.downloaded_bytes;
+    let stream_res = stream_chunk_body(chunk, ctx, &mut file, resp, &mut durable_bytes).await;
+
+    // Whatever happened (done, paused, cancelled, network error), make the written bytes
+    // durable before this chunk is reported back for persistence.
+    let sync_res = async {
+        file.flush().await?;
+        file.sync_data().await
+    }
+    .await;
+    match &sync_res {
+        Ok(()) => durable_bytes = chunk.downloaded_bytes,
+        Err(err) => {
+            warn!(chunk = chunk.index, error = %err, "failed to sync chunk data; rolling progress back");
+            chunk.downloaded_bytes = durable_bytes;
+            chunk.completed = false;
+        }
+    }
+    stream_res?;
+    sync_res?;
+
+    if ctx.known_total {
+        let expected_len = chunk.end_byte - chunk.start_byte + 1;
+        if chunk.downloaded_bytes < expected_len {
+            return Err(DownloadError::InvalidResponse(format!(
+                "chunk {} ended prematurely: got {} of {} bytes",
+                chunk.index, chunk.downloaded_bytes, expected_len
+            )));
+        }
+        chunk.completed = true;
+    } else {
+        chunk.end_byte = chunk.downloaded_bytes.saturating_sub(1);
+        chunk.completed = true;
+    }
+
+    let _ = ctx.progress_tx.try_send(WorkerProgress {
+        chunk_index: chunk.index as usize,
+        downloaded_bytes: chunk.downloaded_bytes,
+        durable_bytes,
+        completed: true,
+    });
+
+    Ok(())
+}
+
+/// Sync written chunk data to disk at least this often (by bytes or by time), so the
+/// persisted resume offset never runs far behind what is actually downloaded.
+const SYNC_EVERY_BYTES: u64 = 8 * 1024 * 1024;
+const SYNC_EVERY: Duration = Duration::from_secs(1);
+
+async fn stream_chunk_body(
+    chunk: &mut ChunkInfo,
+    ctx: &mut ChunkWorkerContext,
+    file: &mut tokio::fs::File,
+    resp: reqwest::Response,
+    durable_bytes: &mut u64,
+) -> Result<(), DownloadError> {
     let mut stream = resp.bytes_stream();
     let mut control_closed = false;
     let mut abort_closed = false;
+    let mut last_sync = Instant::now();
 
     loop {
         check_control(&ctx.control_rx, &ctx.abort_rx)?;
@@ -987,9 +1136,19 @@ async fn download_chunk_inner(
                     chunk.completed = true;
                 }
 
+                if chunk.downloaded_bytes - *durable_bytes >= SYNC_EVERY_BYTES
+                    || last_sync.elapsed() >= SYNC_EVERY
+                {
+                    file.flush().await?;
+                    file.sync_data().await?;
+                    *durable_bytes = chunk.downloaded_bytes;
+                    last_sync = Instant::now();
+                }
+
                 let _ = ctx.progress_tx.try_send(WorkerProgress {
                     chunk_index: chunk.index as usize,
                     downloaded_bytes: chunk.downloaded_bytes,
+                    durable_bytes: *durable_bytes,
                     completed: chunk.completed,
                 });
 
@@ -997,35 +1156,10 @@ async fn download_chunk_inner(
                     break;
                 }
             }
-            Some(Err(err)) => {
-                let _ = file.flush().await;
-                return Err(DownloadError::Http(err));
-            }
+            Some(Err(err)) => return Err(DownloadError::Http(err)),
             None => break,
         }
     }
-
-    file.flush().await?;
-
-    if ctx.known_total {
-        let expected_len = chunk.end_byte - chunk.start_byte + 1;
-        if chunk.downloaded_bytes < expected_len {
-            return Err(DownloadError::InvalidResponse(format!(
-                "chunk {} ended prematurely: got {} of {} bytes",
-                chunk.index, chunk.downloaded_bytes, expected_len
-            )));
-        }
-        chunk.completed = true;
-    } else {
-        chunk.end_byte = chunk.downloaded_bytes.saturating_sub(1);
-        chunk.completed = true;
-    }
-
-    let _ = ctx.progress_tx.try_send(WorkerProgress {
-        chunk_index: chunk.index as usize,
-        downloaded_bytes: chunk.downloaded_bytes,
-        completed: true,
-    });
 
     Ok(())
 }
@@ -1223,6 +1357,75 @@ async fn allocate_unique_file(dir: &Path, file_name: &str) -> Result<String, Dow
         std::io::ErrorKind::AlreadyExists,
         format!("no free file name for '{file_name}' in {}", dir.display()),
     )))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChecksumAlgorithm {
+    Sha256,
+    Sha512,
+}
+
+impl ChecksumAlgorithm {
+    fn name(self) -> &'static str {
+        match self {
+            ChecksumAlgorithm::Sha256 => "sha256",
+            ChecksumAlgorithm::Sha512 => "sha512",
+        }
+    }
+}
+
+/// Parses `algo:hex`, `algo=hex` or bare hex into `(algorithm, lowercase hex)`.
+fn parse_checksum(raw: &str) -> Option<(ChecksumAlgorithm, String)> {
+    let raw = raw.trim();
+    let (algo, hex) = match raw.find([':', '=']) {
+        Some(pos) => (Some(&raw[..pos]), &raw[pos + 1..]),
+        None => (None, raw),
+    };
+    let hex = hex.trim().to_ascii_lowercase();
+    if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let algorithm = match algo.map(|a| a.trim().to_ascii_lowercase().replace('-', "")) {
+        Some(a) if a == "sha256" => ChecksumAlgorithm::Sha256,
+        Some(a) if a == "sha512" => ChecksumAlgorithm::Sha512,
+        Some(_) => return None,
+        None if hex.len() == 64 => ChecksumAlgorithm::Sha256,
+        None if hex.len() == 128 => ChecksumAlgorithm::Sha512,
+        None => return None,
+    };
+    let expected_len = match algorithm {
+        ChecksumAlgorithm::Sha256 => 64,
+        ChecksumAlgorithm::Sha512 => 128,
+    };
+    (hex.len() == expected_len).then_some((algorithm, hex))
+}
+
+fn hash_file(path: &Path, algorithm: ChecksumAlgorithm) -> std::io::Result<String> {
+    use sha2::Digest;
+    use std::io::Read;
+
+    fn run<D: Digest>(mut file: std::fs::File) -> std::io::Result<String> {
+        let mut hasher = D::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+
+    let file = std::fs::File::open(path)?;
+    match algorithm {
+        ChecksumAlgorithm::Sha256 => run::<sha2::Sha256>(file),
+        ChecksumAlgorithm::Sha512 => run::<sha2::Sha512>(file),
+    }
 }
 
 fn should_apply_suggested_name(current: &str) -> bool {

@@ -776,3 +776,81 @@ async fn daemon_recovers_tasks_left_active_by_an_unclean_shutdown() {
     let _ = mock_shutdown.send(());
     let _ = mock_handle.await;
 }
+
+#[tokio::test]
+async fn deleting_an_active_download_does_not_resurrect_it() {
+    let temp = TempDir::new().expect("create temp dir");
+    let db_path = temp.path().join("vortex-delete.db");
+    let download_dir = temp.path().join("downloads");
+    let plugins_dir = temp.path().join("plugins"); // empty: plain HTTP download
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 7 + 1) % 251) as u8).collect();
+    let (mock_base, mock_shutdown, mock_handle) = spawn_mock_file_server(payload).await;
+
+    let daemon_config = DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        db_path: db_path.clone(),
+        plugins_dir: Some(plugins_dir),
+        plugins_dir_explicit: true,
+        default_download_dir: download_dir.clone(),
+        max_concurrent_downloads: 1,
+        event_bus_capacity: 1024,
+        download_config: DownloadConfig {
+            min_chunk_size: 128 * 1024,
+            max_connections_per_task: 2,
+            progress_emit_interval: Duration::from_millis(20),
+            persist_interval: Duration::from_millis(20),
+            ..Default::default()
+        },
+        api_token: None,
+    };
+    let service = DaemonService::start(daemon_config).await.expect("start");
+
+    let api: &dyn vortex_api::ApiService = service.as_ref();
+    api.set_global_speed_limit(Some(32 * 1024))
+        .await
+        .expect("throttle");
+    let created = api
+        .add_task(AddTaskRequest {
+            url: Url::parse(&format!("{mock_base}/files/payload.bin")).unwrap(),
+            destination_dir: Some(download_dir),
+            file_name: Some("doomed.bin".to_string()),
+            package_id: None,
+            headers: HashMap::new(),
+            priority: None,
+        })
+        .await
+        .expect("add task");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let tasks = api.list_tasks().await.unwrap();
+        let task = tasks.iter().find(|t| t.id == created.id).expect("task exists");
+        if task.state == TaskState::Downloading && task.downloaded_bytes > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "download never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    api.delete_task(created.id).await.expect("delete active task");
+
+    // Give a late worker write every chance to land, then check both views.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !api.list_tasks().await.unwrap().iter().any(|t| t.id == created.id),
+        "deleted task reappeared in the task list"
+    );
+
+    service.shutdown().await.unwrap();
+    drop(service);
+    let _ = mock_shutdown.send(());
+    mock_handle.await.unwrap();
+
+    let reopened = SqliteStorage::open(&db_path).unwrap();
+    assert!(
+        reopened.get_task(created.id).await.unwrap().is_none(),
+        "deleted task was written back to SQLite"
+    );
+}

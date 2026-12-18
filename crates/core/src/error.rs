@@ -127,6 +127,29 @@ pub enum DownloadError {
 
     #[error("chunk worker failed: {0}")]
     WorkerFailed(String),
+
+    #[error("checksum mismatch ({algorithm}): expected {expected}, got {actual}")]
+    ChecksumMismatch {
+        algorithm: String,
+        expected: String,
+        actual: String,
+    },
+}
+
+impl DownloadError {
+    /// Returns `true` for failures that a later attempt can plausibly get past: network
+    /// errors, timeouts, truncated bodies, a file changed mid-download, and HTTP
+    /// 408/425/429/5xx. Disk errors, 4xx, bad ranges and checksum mismatches are final.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            DownloadError::Http(err) => !err.is_builder() && !err.is_redirect(),
+            DownloadError::UnexpectedStatus { status, .. } => {
+                matches!(status, 408 | 425 | 429 | 500..=599)
+            }
+            DownloadError::InvalidResponse(_) | DownloadError::EtagMismatch { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 /// Top-level domain error unifying errors across all core contracts.
