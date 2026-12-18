@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/db",
+    "crates/plugin-host",
+    "crates/extractor",
+    "crates/api",
+    "apps/daemon",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Vortex Contributors"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["sync"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+url = { version = "2", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", features = ["stream", "json"] }
+futures-util = "0.3"
+bytes = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rquickjs = "0.9"
+regex = "1"
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tempfile = "3"
+
+# Internal workspace crates
+vortex-core = { path = "crates/core" }
+vortex-db = { path = "crates/db" }
+vortex-plugin-host = { path = "crates/plugin-host" }
+vortex-extractor = { path = "crates/extractor" }
+vortex-api = { path = "crates/api" }

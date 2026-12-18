@@ -1,0 +1,27 @@
+[package]
+name = "vortex-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+vortex-core.workspace = true
+vortex-db.workspace = true
+vortex-plugin-host.workspace = true
+vortex-extractor.workspace = true
+vortex-api.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

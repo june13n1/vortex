@@ -1,0 +1,41 @@
+use tracing_subscriber::EnvFilter;
+use vortex_daemon::{DaemonConfig, DaemonService};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let config = DaemonConfig::from_env()?;
+    let bind_addr = config.bind_addr;
+
+    tracing::info!(
+        bind_addr = %bind_addr,
+        db_path = %config.db_path.display(),
+        download_dir = %config.default_download_dir.display(),
+        max_concurrent = config.max_concurrent_downloads,
+        "starting vortex-daemon"
+    );
+
+    let service = DaemonService::start(config).await?;
+    let api_state = service.api_state();
+
+    let serve_result = vortex_api::serve(bind_addr, api_state, async {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => tracing::info!("received Ctrl+C, shutting down vortex-daemon"),
+            Err(err) => tracing::warn!(error = %err, "failed waiting for Ctrl+C signal"),
+        }
+    })
+    .await;
+
+    if let Err(err) = service.shutdown().await {
+        tracing::warn!(error = %err, "daemon shutdown completed with errors");
+    }
+
+    serve_result?;
+    tracing::info!("vortex-daemon stopped cleanly");
+    Ok(())
+}
