@@ -268,6 +268,12 @@ impl DownloadEngine {
         }
 
         tokio::fs::create_dir_all(&task.destination_dir).await?;
+        if task.chunks.is_empty() {
+            // Fresh download: claim a name nobody else uses. Without this an existing user
+            // file with the same name was truncated to 0 bytes, and two tasks with the same
+            // name wrote into one file concurrently.
+            task.file_name = allocate_unique_file(&task.destination_dir, &task.file_name).await?;
+        }
         let dest_path = task.destination_dir.join(&task.file_name);
         let file_exists = tokio::fs::try_exists(&dest_path).await?;
 
@@ -1181,6 +1187,42 @@ fn is_range_fallback_error(err: &DownloadError) -> bool {
             ..
         } | DownloadError::InvalidRange(_)
     )
+}
+
+/// Atomically reserves `file_name` in `dir`, or `stem (n).ext` if it is taken, by creating
+/// an empty placeholder with `create_new` (fails if the file already exists, so concurrent
+/// tasks can never claim the same path). Returns the reserved file name.
+async fn allocate_unique_file(dir: &Path, file_name: &str) -> Result<String, DownloadError> {
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download");
+    let ext = path.extension().and_then(|e| e.to_str());
+
+    for n in 0..10_000u32 {
+        let candidate = match (n, ext) {
+            (0, _) => file_name.to_string(),
+            (_, Some(ext)) => format!("{stem} ({n}).{ext}"),
+            (_, None) => format!("{stem} ({n})"),
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(&candidate))
+            .await
+        {
+            Ok(_) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    Err(DownloadError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free file name for '{file_name}' in {}", dir.display()),
+    )))
 }
 
 fn should_apply_suggested_name(current: &str) -> bool {

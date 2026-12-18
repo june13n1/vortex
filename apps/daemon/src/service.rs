@@ -41,6 +41,9 @@ pub struct DaemonConfig {
     pub max_concurrent_downloads: usize,
     pub event_bus_capacity: usize,
     pub download_config: DownloadConfig,
+    /// Secret required by the HTTP/WebSocket API. `None` generates a random one at startup
+    /// (read it back with [`DaemonService::api_token`]).
+    pub api_token: Option<String>,
 }
 
 impl Default for DaemonConfig {
@@ -59,6 +62,7 @@ impl Default for DaemonConfig {
                 persist_interval: Duration::from_millis(500),
                 ..DownloadConfig::default()
             },
+            api_token: None,
         }
     }
 }
@@ -103,6 +107,16 @@ impl DaemonConfig {
             let trimmed = raw_max.trim();
             if !trimmed.is_empty() {
                 config.max_concurrent_downloads = trimmed.parse::<usize>()?.max(1);
+            }
+        }
+
+        if let Ok(raw_token) = std::env::var("VORTEX_API_TOKEN") {
+            let trimmed = raw_token.trim();
+            if !trimmed.is_empty() {
+                if trimmed.len() < 32 {
+                    anyhow::bail!("VORTEX_API_TOKEN must be at least 32 characters");
+                }
+                config.api_token = Some(trimmed.to_string());
             }
         }
 
@@ -194,6 +208,7 @@ pub struct DaemonService {
     queue: QueueHandle,
     default_download_dir: PathBuf,
     event_worker: Mutex<Option<JoinHandle<()>>>,
+    api_token: Arc<str>,
 }
 
 impl DaemonService {
@@ -254,6 +269,8 @@ impl DaemonService {
             DEFAULT_QUEUE_CHANNEL_CAPACITY,
         );
 
+        recover_interrupted_tasks(&storage).await?;
+
         let subscription = event_bus.subscribe().await?;
         let worker_storage = storage.clone();
         let worker_extractor = Arc::clone(&extractor);
@@ -275,7 +292,17 @@ impl DaemonService {
             queue,
             default_download_dir: config.default_download_dir,
             event_worker: Mutex::new(Some(event_worker)),
+            api_token: Arc::from(
+                config
+                    .api_token
+                    .unwrap_or_else(vortex_api::generate_api_token),
+            ),
         }))
+    }
+
+    /// Returns the secret API clients must present (see [`vortex_api::ApiState::auth_token`]).
+    pub fn api_token(&self) -> &str {
+        &self.api_token
     }
 
     /// Returns the [`ApiState`] required by `vortex_api::serve` / `serve_with_listener`.
@@ -283,6 +310,7 @@ impl DaemonService {
         ApiState {
             service: Arc::clone(self) as Arc<dyn ApiService>,
             event_bus: Arc::clone(&self.event_bus) as Arc<dyn EventBus>,
+            auth_token: Arc::clone(&self.api_token),
         }
     }
 
@@ -455,7 +483,8 @@ impl ApiService for DaemonService {
             &resolved_url,
             &req.url,
         );
-        let destination_dir = resolve_destination_dir(req.destination_dir, &self.default_download_dir);
+        let destination_dir =
+            resolve_destination_dir(req.destination_dir, &self.default_download_dir)?;
 
         resolved_headers.extend(req.headers);
 
@@ -559,9 +588,13 @@ impl ApiService for DaemonService {
                     return Err(ApiError::NotFound(format!("task {id} not found")));
                 };
 
+                // The task is not in the live queue, so a persisted Queued/Downloading/Resolving
+                // state is stale (left by a crash or a kill) and must be re-enqueued too.
                 match task.state {
-                    TaskState::Queued | TaskState::Downloading => Ok(()),
-                    TaskState::Paused
+                    TaskState::Queued
+                    | TaskState::Downloading
+                    | TaskState::Resolving
+                    | TaskState::Paused
                     | TaskState::Failed { .. }
                     | TaskState::Cancelled
                     | TaskState::Pending => {
@@ -716,6 +749,36 @@ impl ApiService for DaemonService {
     }
 }
 
+/// Marks tasks that were active when the previous process ended without a graceful
+/// shutdown (crash, kill, power loss) as `Paused`.
+///
+/// Graceful shutdown already pauses everything; this makes a hard stop end in the same
+/// state, so `resume` works on them and the UI does not show a download that never runs.
+/// Chunk progress is kept, so resuming continues from the persisted offsets.
+async fn recover_interrupted_tasks(storage: &SqliteStorage) -> anyhow::Result<()> {
+    let mut recovered = 0usize;
+    for task in storage.list_tasks().await? {
+        if matches!(
+            task.state,
+            TaskState::Pending
+                | TaskState::Resolving
+                | TaskState::Queued
+                | TaskState::Downloading
+                | TaskState::Verifying
+        ) {
+            storage.update_task_state(task.id, TaskState::Paused).await?;
+            recovered += 1;
+        }
+    }
+    if recovered > 0 {
+        tracing::info!(
+            count = recovered,
+            "marked tasks interrupted by an unclean shutdown as paused"
+        );
+    }
+    Ok(())
+}
+
 async fn run_domain_event_bridge(
     mut subscription: Box<dyn vortex_core::EventSubscription>,
     storage: SqliteStorage,
@@ -850,7 +913,29 @@ fn infer_file_name(url: &Url) -> Option<String> {
     sanitize_file_name(segment)
 }
 
-fn resolve_destination_dir(requested: Option<PathBuf>, default_dir: &Path) -> PathBuf {
+/// Resolves the requested destination directory.
+///
+/// Absolute paths stay allowed because the user picks folders in the UI; the API itself is
+/// now token-protected. `..` components are rejected so a relative path cannot climb out of
+/// the default download directory, and so no path hides where it really points.
+fn resolve_destination_dir(
+    requested: Option<PathBuf>,
+    default_dir: &Path,
+) -> Result<PathBuf, ApiError> {
+    let resolved = resolve_destination_dir_unchecked(requested, default_dir);
+    if resolved
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ApiError::BadRequest(format!(
+            "destination_dir must not contain '..': {}",
+            resolved.display()
+        )));
+    }
+    Ok(resolved)
+}
+
+fn resolve_destination_dir_unchecked(requested: Option<PathBuf>, default_dir: &Path) -> PathBuf {
     let Some(raw) = requested else {
         return default_dir.to_path_buf();
     };
@@ -944,27 +1029,27 @@ mod tests {
     #[test]
     fn resolve_destination_dir_handles_defaults_relative_and_absolute() {
         let default_dir = PathBuf::from(r"C:\Users\demo\Downloads\Vortex");
-        assert_eq!(resolve_destination_dir(None, &default_dir), default_dir);
-        assert_eq!(
-            resolve_destination_dir(Some(PathBuf::from("")), &default_dir),
-            default_dir
-        );
-        assert_eq!(
-            resolve_destination_dir(Some(PathBuf::from("downloads")), &default_dir),
-            default_dir
-        );
-        assert_eq!(
-            resolve_destination_dir(Some(PathBuf::from("./downloads")), &default_dir),
-            default_dir
-        );
-        assert_eq!(
-            resolve_destination_dir(Some(PathBuf::from("ISO")), &default_dir),
-            default_dir.join("ISO")
-        );
+        let resolve = |p: Option<PathBuf>| resolve_destination_dir(p, &default_dir).unwrap();
+        assert_eq!(resolve(None), default_dir);
+        assert_eq!(resolve(Some(PathBuf::from(""))), default_dir);
+        assert_eq!(resolve(Some(PathBuf::from("downloads"))), default_dir);
+        assert_eq!(resolve(Some(PathBuf::from("./downloads"))), default_dir);
+        assert_eq!(resolve(Some(PathBuf::from("ISO"))), default_dir.join("ISO"));
         #[cfg(windows)]
         {
             let abs = PathBuf::from(r"D:\Archives");
-            assert_eq!(resolve_destination_dir(Some(abs.clone()), &default_dir), abs);
+            assert_eq!(resolve(Some(abs.clone())), abs);
+        }
+    }
+
+    #[test]
+    fn resolve_destination_dir_rejects_parent_components() {
+        let default_dir = PathBuf::from(r"C:\Users\demo\Downloads\Vortex");
+        for raw in ["../../AppData", "ISO/../../x", "~/../Public", r"C:\Users\demo\..\Public"] {
+            assert!(
+                resolve_destination_dir(Some(PathBuf::from(raw)), &default_dir).is_err(),
+                "{raw} should be rejected"
+            );
         }
     }
 

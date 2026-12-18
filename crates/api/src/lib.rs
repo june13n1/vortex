@@ -40,6 +40,12 @@ pub enum ApiError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     #[error("internal API error: {0}")]
     Internal(String),
 }
@@ -50,6 +56,8 @@ impl ApiError {
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            ApiError::Forbidden(_) => StatusCode::FORBIDDEN,
             ApiError::Transport(_) | ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::Core(core_err) => match core_err {
                 CoreError::Storage(StorageError::NotFound(_))
@@ -95,6 +103,19 @@ pub trait ApiService: Send + Sync {
 pub struct ApiState {
     pub service: Arc<dyn ApiService>,
     pub event_bus: Arc<dyn EventBus>,
+    /// Secret every request except `GET /api/health` must present, either as
+    /// `Authorization: Bearer <token>` or (for browser WebSockets, which cannot set
+    /// headers) as the `token` query parameter.
+    pub auth_token: Arc<str>,
+}
+
+/// Generates a fresh random API token (two UUID v4 values, 244 bits from the OS CSPRNG).
+pub fn generate_api_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 /// Binds to `addr` and serves the API router until `shutdown` resolves.
@@ -317,6 +338,129 @@ mod tests {
         }
     }
 
+    const TEST_TOKEN: &str = "test-token-0123456789abcdef";
+
+    fn authed_client() -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {TEST_TOKEN}")).unwrap(),
+        );
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap()
+    }
+
+    async fn raw_status(addr: SocketAddr, request: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).await.unwrap();
+        status_line
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_token_foreign_host_and_foreign_origin() {
+        let bus = Arc::new(BroadcastEventBus::new(16));
+        let (addr, shutdown_tx, handle) = spawn_test_server(bus).await;
+        let base = format!("http://{addr}");
+        let anon = reqwest::Client::new();
+
+        // No token → 401, and the request never reaches the service.
+        let resp = anon.get(format!("{base}/api/tasks")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let resp = anon
+            .post(format!("{base}/api/tasks"))
+            .json(&serde_json::json!({ "url": "https://example.com/x.bat" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // Wrong token → 401.
+        let resp = anon
+            .get(format!("{base}/api/tasks"))
+            .bearer_auth("wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // WebSocket without token → 401 instead of an upgrade.
+        let ws_status = raw_status(
+            addr,
+            &format!(
+                "GET /ws/events HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(ws_status.starts_with("HTTP/1.1 401"), "got: {ws_status}");
+
+        // DNS rebinding: valid token but non-loopback Host → 403.
+        let rebind_status = raw_status(
+            addr,
+            &format!(
+                "GET /api/tasks HTTP/1.1\r\nHost: evil.example:{}\r\n\
+                 Authorization: Bearer {TEST_TOKEN}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(rebind_status.starts_with("HTTP/1.1 403"), "got: {rebind_status}");
+
+        // A web page origin gets no CORS grant, so the browser blocks it.
+        let resp = anon
+            .request(reqwest::Method::OPTIONS, format!("{base}/api/tasks"))
+            .header("Origin", "https://evil.example")
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "content-type")
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
+
+        // The desktop webview origin is granted.
+        let resp = anon
+            .request(reqwest::Method::OPTIONS, format!("{base}/api/tasks"))
+            .header("Origin", "http://tauri.localhost")
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "content-type,authorization")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("http://tauri.localhost")
+        );
+
+        let _ = shutdown_tx.send(());
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn loopback_host_check() {
+        assert!(routes_host_ok("127.0.0.1:17890"));
+        assert!(routes_host_ok("localhost"));
+        assert!(routes_host_ok("LOCALHOST:1"));
+        assert!(routes_host_ok("[::1]:17890"));
+        assert!(routes_host_ok("[::1]"));
+        assert!(!routes_host_ok("evil.example:17890"));
+        assert!(!routes_host_ok("127.0.0.1.evil.example"));
+        assert!(!routes_host_ok("localhost.evil.example:80"));
+        assert!(!routes_host_ok("[::2]:17890"));
+        assert!(!routes_host_ok(""));
+    }
+
+    fn routes_host_ok(host: &str) -> bool {
+        crate::routes::is_loopback_host(host)
+    }
+
     async fn spawn_test_server(
         event_bus: Arc<dyn EventBus>,
     ) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
@@ -325,6 +469,7 @@ mod tests {
         let state = ApiState {
             service: Arc::new(MockApiService::new()),
             event_bus,
+            auth_token: Arc::from(TEST_TOKEN),
         };
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
@@ -398,12 +543,12 @@ mod tests {
         let bus = Arc::new(BroadcastEventBus::new(16));
         let (addr, shutdown_tx, handle) = spawn_test_server(bus).await;
         let base = format!("http://{addr}");
-        let client = reqwest::Client::new();
+        let client = authed_client();
 
-        // Health + CORS
-        let health_resp = client
+        // Health is reachable without a token; CORS echoes only the webview origin.
+        let health_resp = reqwest::Client::new()
             .get(format!("{base}/api/health"))
-            .header("Origin", "http://localhost:5173")
+            .header("Origin", "tauri://localhost")
             .send()
             .await
             .unwrap();
@@ -413,7 +558,7 @@ mod tests {
                 .headers()
                 .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some("tauri://localhost")
         );
         let health: HealthResponse = health_resp.json().await.unwrap();
         assert_eq!(health.status, "ok");
@@ -568,7 +713,7 @@ mod tests {
         let bus = Arc::new(BroadcastEventBus::new(2));
         let (addr, shutdown_tx, handle) = spawn_test_server(bus.clone()).await;
 
-        let mut ws_reader = ws_connect(addr, "/ws/events").await;
+        let mut ws_reader = ws_connect(addr, &format!("/ws/events?token={TEST_TOKEN}")).await;
 
         let event1 = DomainEvent::TaskAdded {
             task_id: Uuid::new_v4(),

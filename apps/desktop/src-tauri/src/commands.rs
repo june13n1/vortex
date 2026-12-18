@@ -50,10 +50,21 @@ pub struct SpeedLimitSetting {
 }
 
 /// HTTP client wrapping [`reqwest::Client`] for communicating with the local Vortex daemon.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonClient {
     client: reqwest::Client,
     base_url: String,
+    api_token: Option<String>,
+}
+
+impl std::fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the API token.
+        f.debug_struct("DaemonClient")
+            .field("base_url", &self.base_url)
+            .field("has_api_token", &self.api_token.is_some())
+            .finish()
+    }
 }
 
 impl Default for DaemonClient {
@@ -65,11 +76,36 @@ impl Default for DaemonClient {
 impl DaemonClient {
     /// Creates a new [`DaemonClient`] pointing at `base_url` (trailing slash trimmed).
     pub fn new(base_url: impl Into<String>) -> Self {
+        Self::with_token(base_url, None)
+    }
+
+    /// Creates a [`DaemonClient`] that sends `Authorization: Bearer <api_token>` on every request.
+    pub fn with_token(base_url: impl Into<String>, api_token: Option<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        Self {
-            client: reqwest::Client::new(),
-            base_url,
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(token) = &api_token {
+            match reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+                Ok(mut value) => {
+                    value.set_sensitive(true);
+                    headers.insert(reqwest::header::AUTHORIZATION, value);
+                }
+                Err(err) => tracing::error!(error = %err, "API token is not a valid header value"),
+            }
         }
+        let client = reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            client,
+            base_url,
+            api_token,
+        }
+    }
+
+    /// Returns the API token this client authenticates with, if any.
+    pub fn api_token(&self) -> Option<&str> {
+        self.api_token.as_deref()
     }
 
     /// Creates a [`DaemonClient`] targeting [`DEFAULT_DAEMON_URL`].

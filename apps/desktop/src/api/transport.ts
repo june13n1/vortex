@@ -37,10 +37,34 @@ export function getApiBaseUrl(): string {
   return base.replace(/\/+$/, '');
 }
 
-export function getWsEventsUrl(): string {
-  const httpBase = getApiBaseUrl();
+/** API token for the browser (non-Tauri) dev mode; the desktop app gets it over IPC. */
+function getDevApiToken(): string | null {
+  const configured = import.meta.env.VITE_API_TOKEN;
+  return typeof configured === 'string' && configured.trim().length > 0
+    ? configured.trim()
+    : null;
+}
+
+interface ApiConnection {
+  base_url: string;
+  token: string | null;
+}
+
+/**
+ * Builds the `/ws/events` URL including the API token. Browsers cannot set an
+ * `Authorization` header on a WebSocket, so the daemon accepts `?token=` there.
+ */
+export async function getWsEventsUrl(): Promise<string> {
+  let httpBase = getApiBaseUrl();
+  let token = getDevApiToken();
+  if (isTauriEnvironment()) {
+    const conn = await tauriInvoke<ApiConnection>('get_api_connection');
+    httpBase = conn.base_url.replace(/\/+$/, '');
+    token = conn.token;
+  }
   const wsBase = httpBase.replace(/^http/i, 'ws');
-  return `${wsBase}/ws/events`;
+  const query = token ? `?token=${encodeURIComponent(token)}` : '';
+  return `${wsBase}/ws/events${query}`;
 }
 
 async function tauriInvoke<T>(
@@ -59,6 +83,10 @@ async function httpRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
+  }
+  const token = getDevApiToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
 
   const response = await fetch(url, {
@@ -288,16 +316,18 @@ export function connectEventsSocket(
     attempt = Math.min(attempt + 1, 4);
     reconnectTimer = window.setTimeout(() => {
       reconnectTimer = null;
-      connect();
+      void connect();
     }, delayMs);
   };
 
-  const connect = () => {
+  const connect = async () => {
     if (closedByCaller) return;
     onStatusChange('connecting');
 
     try {
-      const ws = new WebSocket(getWsEventsUrl());
+      const url = await getWsEventsUrl();
+      if (closedByCaller) return;
+      const ws = new WebSocket(url);
       socket = ws;
 
       ws.onopen = () => {
@@ -342,7 +372,7 @@ export function connectEventsSocket(
     }
   };
 
-  connect();
+  void connect();
 
   return {
     close: () => {

@@ -858,11 +858,14 @@ async fn disk_open_failure_transitions_task_to_failed_state() {
     let engine = DownloadEngine::new(DownloadConfig::default()).expect("engine");
     let tmp = TempDir::new().expect("tempdir");
 
-    // Create a directory with the exact same name as destination file so OpenOptions::open fails!
-    let blocker_dir = tmp.path().join("blocked.bin");
-    tokio::fs::create_dir_all(&blocker_dir).await.unwrap();
+    // Make the destination *directory* a regular file so no file can be created under it.
+    // (A same-named directory at the file path is no longer an error: the engine now picks
+    // a free name instead of clobbering whatever is already there.)
+    let blocker_file = tmp.path().join("not-a-dir");
+    tokio::fs::write(&blocker_file, b"x").await.unwrap();
 
     let mut task = make_task(addr, &tmp, "blocked.bin");
+    task.destination_dir = blocker_file;
     let (_tx, rx) = tokio::sync::watch::channel(DownloadControl::Run);
 
     let err = engine
@@ -925,5 +928,47 @@ async fn queue_manager_can_resume_cancelled_task() {
     );
 
     handle.shutdown().await.unwrap();
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn fresh_download_never_overwrites_existing_file_and_same_names_do_not_collide() {
+    let payload = make_payload(64 * 1024);
+    let state = MockServerState::new(payload.clone(), "\"unique\"");
+    let (addr, server_handle) = spawn_mock_server(state).await;
+
+    let engine = DownloadEngine::new(DownloadConfig::default()).expect("engine");
+    let tmp = TempDir::new().expect("tempdir");
+
+    // A user file that already sits at the target name must survive untouched.
+    let existing = tmp.path().join("setup.exe");
+    tokio::fs::write(&existing, b"user data").await.unwrap();
+
+    let mut first = make_task(addr, &tmp, "setup.exe");
+    let mut second = make_task(addr, &tmp, "setup.exe");
+    let (_tx1, rx1) = tokio::sync::watch::channel(DownloadControl::Run);
+    let (_tx2, rx2) = tokio::sync::watch::channel(DownloadControl::Run);
+
+    let (r1, r2) = tokio::join!(
+        engine.download(&mut first, rx1, None),
+        engine.download(&mut second, rx2, None)
+    );
+    r1.expect("first download");
+    r2.expect("second download");
+
+    assert_eq!(tokio::fs::read(&existing).await.unwrap(), b"user data");
+    assert_ne!(first.file_name, "setup.exe");
+    assert_ne!(second.file_name, "setup.exe");
+    assert_ne!(first.file_name, second.file_name);
+    for task in [&first, &second] {
+        assert!(
+            task.file_name == "setup (1).exe" || task.file_name == "setup (2).exe",
+            "unexpected name {}",
+            task.file_name
+        );
+        let bytes = tokio::fs::read(tmp.path().join(&task.file_name)).await.unwrap();
+        assert_eq!(bytes, payload);
+    }
+
     server_handle.abort();
 }
