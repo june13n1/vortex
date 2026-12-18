@@ -16,7 +16,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "net", "macro
 tracing.workspace = true
 tracing-subscriber.workspace = true
 reqwest.workspace = true
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["image-png"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

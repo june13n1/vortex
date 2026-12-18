@@ -184,6 +184,18 @@ pub fn run() -> anyhow::Result<()> {
     let app = tauri::Builder::default()
         .manage(DaemonClient::default_local())
         .setup(move |app| {
+            if let Some(window) = app.get_webview_window("main") {
+                match tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png")) {
+                    Ok(icon) => {
+                        if let Err(err) = window.set_icon(icon) {
+                            tracing::warn!(error = %err, "failed to apply runtime window icon");
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to decode embedded window icon");
+                    }
+                }
+            }
             let config = resolve_daemon_config(app);
             let rx = {
                 let mut guard = setup_shutdown_rx
